@@ -392,3 +392,20 @@ fn test_clap_output_and_exit_codes() {
         .stdout("")
         .stderr(predicate::str::contains("--no-such-option"));
 }
+
+/// As `sccache-rustc`, sccache is itself, not a compiler of that name.
+#[cfg(unix)]
+#[test]
+fn test_sccache_rustc_name() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let link = tempdir.path().join("sccache-rustc");
+    std::os::unix::fs::symlink(sccache_command().get_program(), &link)?;
+
+    Command::new(link)
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("sccache "));
+
+    Ok(())
+}

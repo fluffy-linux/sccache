@@ -215,8 +215,9 @@ pub fn try_parse() -> Result<Command> {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_lowercase())
             {
-                // If the executable has its standard name, do nothing.
-                Some(ref e) if e == env!("CARGO_PKG_NAME") => {}
+                // If the executable has its standard name, do nothing. Nor as sccache-rustc, a
+                // RUSTC_WRAPPER that the cc crate doesn't take for a wrapper of C compilers too.
+                Some(ref e) if e == env!("CARGO_PKG_NAME") || e == "sccache-rustc" => {}
                 // Otherwise, if it was copied/linked under a different $name, act
                 // as if it were invoked with `sccache $name`, but avoid $name resolving
                 // to ourselves again if it's in the PATH.

@@ -61,6 +61,7 @@ use std::process;
 use std::sync::Mutex;
 use std::sync::{Arc, LazyLock};
 use std::time;
+use walkdir::WalkDir;
 
 use crate::errors::*;
 
@@ -374,6 +375,8 @@ pub struct ParsedArguments {
     has_json: bool,
     /// A `--target` parameter that specifies a path to a JSON file.
     target_json: Option<PathBuf>,
+    /// The `--sysroot`, whose libraries are hashed.
+    explicit_sysroot: Option<PathBuf>,
     /// The linker of a proc-macro crate, whose contents are hashed.
     linker: Option<PathBuf>,
 }
@@ -502,7 +505,7 @@ struct RememberedDepInfo {
     outputs: Vec<String>,
 }
 
-/// The hashes of the externs, static libraries and target spec of a crate.
+/// The hashes of the externs, static libraries, and target spec and sysroot of a crate.
 type DepInfoInputs = (Vec<String>, Vec<String>, Vec<String>);
 
 impl RememberedDepInfo {
@@ -1538,6 +1541,7 @@ impl IntoArg for ArgTarget {
 ArgData! {
     TooHardFlag,
     TooHardPath(PathBuf),
+    Sysroot(PathBuf),
     NotCompilationFlag,
     NotCompilation(OsString),
     LinkLibrary(ArgLinkLibrary),
@@ -1583,7 +1587,7 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("--pretty", OsString, CanBeSeparated(b'='), NotCompilation),
     take_arg!("--print", OsString, CanBeSeparated(b'='), NotCompilation),
     take_arg!("--remap-path-prefix", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), TooHardPath),
+    take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), Sysroot),
     take_arg!("--target", ArgTarget, CanBeSeparated(b'='), Target),
     take_arg!("--unpretty", OsString, CanBeSeparated(b'='), NotCompilation),
     flag!("--version", NotCompilationFlag),
@@ -1817,6 +1821,7 @@ fn parse_arguments(
     let mut has_json = false;
     let mut gcno = false;
     let mut target_json = None;
+    let mut explicit_sysroot = None;
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
@@ -1918,6 +1923,7 @@ fn parse_arguments(
                 has_json = true;
             }
             Some(PassThrough(_)) => (),
+            Some(Sysroot(path)) => explicit_sysroot = Some(path.to_owned()),
             Some(Target(target)) => match target {
                 ArgTarget::Path(json_path) => target_json = Some(json_path.to_owned()),
                 ArgTarget::Unsure(_) => cannot_cache!("target unsure"),
@@ -1973,6 +1979,11 @@ fn parse_arguments(
                 cannot_cache!(concat!("missing ", stringify!($x)));
             };
         };
+    }
+    if let Some(sysroot) = &explicit_sysroot
+        && sysroot_rustlibs(&cwd.join(sysroot)).is_empty()
+    {
+        cannot_cache!("--sysroot without rustlib");
     }
     // We don't actually save the input value, but there needs to be one.
     req!(input);
@@ -2089,6 +2100,7 @@ fn parse_arguments(
         color_mode,
         has_json,
         target_json,
+        explicit_sysroot,
         linker,
     })
 }
@@ -2115,6 +2127,50 @@ fn strip_basedirs_os<'a>(value: &'a OsStr, basedirs: &[Vec<u8>]) -> Cow<'a, OsSt
         }),
         Cow::Borrowed(_) => Cow::Borrowed(value),
     }
+}
+
+/// The `rustlib` directories of `sysroot` that rustc may use: `lib64/rustlib` (`lib32/rustlib`
+/// if it is a 32-bit program) if it is there, and `lib/rustlib` if not. None if rustc was
+/// configured with another libdir, which it doesn't tell.
+fn sysroot_rustlibs(sysroot: &Path) -> Vec<PathBuf> {
+    ["lib", "lib32", "lib64"]
+        .iter()
+        .map(|lib| sysroot.join(lib).join("rustlib"))
+        .filter(|rustlib| rustlib.is_dir())
+        .collect()
+}
+
+/// The files rustc may read in `sysroot`, sorted: the crates of each target, its codegen
+/// backends, its linker, its `target.json`. Of the sources of the standard library and of the
+/// compiler, which Rust's own build links there whole, only the file that rustc knows them by:
+/// it puts their paths in debug information if they are there.
+fn sysroot_files(sysroot: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = vec![];
+    for rustlib in sysroot_rustlibs(sysroot) {
+        for sources in [
+            "src/rust/library/std/src/lib.rs",
+            "rustc-src/rust/compiler/rustc/src/main.rs",
+        ] {
+            let path = rustlib.join(sources);
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+        let entries = WalkDir::new(&rustlib)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() != 1 || (e.file_name() != "src" && e.file_name() != "rustc-src")
+            });
+        for entry in entries {
+            let entry = entry.context("Failed to list a sysroot")?;
+            if entry.file_type().is_file() {
+                files.push(entry.into_path());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// The Cargo build directory holding `output_dir`, as a basedir: its nearest ancestor with
@@ -2267,9 +2323,19 @@ where
             target_json_files.push(abs_target_json);
         }
 
-        let target_json_hash = hash_all(&target_json_files, pool);
-        let inputs =
-            async { futures::try_join!(extern_hashes, staticlib_hashes, target_json_hash) };
+        // And what rustc finds by itself in a sysroot named on the commandline. The
+        // default one comes with the compiler, which is hashed.
+        let mut other_files = target_json_files;
+        if let Some(path) = &self.parsed_args.explicit_sysroot {
+            other_files.extend(sysroot_files(&cwd.join(path))?);
+            trace!(
+                "[{}]: hashing the files of sysroot {}",
+                self.parsed_args.crate_name,
+                path.display()
+            );
+        }
+        let other_hashes = hash_all(&other_files, pool);
+        let inputs = async { futures::try_join!(extern_hashes, staticlib_hashes, other_hashes) };
 
         // Find all the source files and hash them, and the outputs, reusing what
         // earlier runs with the same inputs found if those files are unchanged.
@@ -2336,7 +2402,7 @@ where
                     (inputs, sources, outputs)
                 }
             };
-        let (extern_hashes, staticlib_hashes, target_json_hash) = inputs;
+        let (extern_hashes, staticlib_hashes, other_hashes) = inputs;
         let linker_hash = match &self.parsed_args.linker {
             Some(linker) => hash_all(std::slice::from_ref(linker), pool).await?.pop(),
             None => None,
@@ -2398,12 +2464,13 @@ where
         // 4. The digest of all source files (this includes src file from cmdline).
         // 5. The digest of all files listed on the commandline (self.externs).
         // 6. The digest of all static libraries listed on the commandline (self.staticlibs).
-        // 7. The digest of the content of the target json file specified via `--target` (if any).
+        // 7. The digest of the content of the target json file specified via `--target` (if any),
+        //    and of the files of the sysroot specified via `--sysroot` (if any).
         for h in source_hashes
             .into_iter()
             .chain(extern_hashes)
             .chain(staticlib_hashes)
-            .chain(target_json_hash)
+            .chain(other_hashes)
         {
             m.update(h.as_bytes());
         }
@@ -2746,6 +2813,13 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             }
             // The linker is local.
             if crate_types.proc_macro {
+                return None;
+            }
+            // The files of a sysroot other than the compiler's aren't packaged.
+            if arguments
+                .iter()
+                .any(|arg| matches!(arg.get_data(), Some(Sysroot(_))))
+            {
                 return None;
             }
 
@@ -4136,6 +4210,79 @@ LLVM version: 15.0.2
         );
     }
 
+    /// Rust's own build names a sysroot of its own, and fills it as it goes.
+    #[test]
+    fn test_hash_key_sysroot() {
+        let f = TestFixture::new();
+        let args = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--sysroot",
+            "other",
+        ];
+        // Where rustc looks for its libraries there isn't known.
+        let os_args = args.map(OsString::from);
+        fs::create_dir_all(f.tempdir.path().join("other/lib/else/rustlib")).unwrap();
+        assert_eq!(
+            parse_arguments(&os_args, f.tempdir.path(), &[], TEST_HOST),
+            CompilerArguments::CannotCache("--sysroot without rustlib", None)
+        );
+
+        fs::create_dir_all(f.tempdir.path().join("other/lib/rustlib")).unwrap();
+        let mut keys = vec![hash_key(&f, &args, &[], |_| Ok(()), false)];
+        // Each file, new and then changed, is another key.
+        for file in [
+            "lib/rustlib/fake-target/lib/libstd.rlib",
+            "lib/rustlib/fake-target/lib/self-contained/crt1.o",
+            "lib/rustlib/fake-target/codegen-backends/librustc_codegen_llvm.so",
+            "lib/rustlib/fake-target/bin/rust-lld",
+            "lib/rustlib/fake-target/target.json",
+            "lib/rustlib/src/rust/library/std/src/lib.rs",
+            "lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs",
+            "lib64/rustlib/fake-target/lib/libstd.rlib",
+        ] {
+            let key = |contents: &[u8]| {
+                let write = |root: &Path| {
+                    let path = root.join("other").join(file);
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    fs::write(path, contents)?;
+                    Ok(())
+                };
+                hash_key(&f, &args, &[], write, false)
+            };
+            let v1 = key(b"v1");
+            let v2 = key(b"v2");
+            assert!(!keys.contains(&v1), "{file}: new, and not in the key");
+            assert!(!keys.contains(&v2) && v1 != v2, "{file}: not in the key");
+            assert_eq!(key(b"v1"), v1);
+            keys.push(v1);
+        }
+        // The other sources aren't read.
+        let write = |root: &Path| {
+            fs::write(root.join("other/lib/rustlib/src/rust/Cargo.toml"), "v1")?;
+            Ok(())
+        };
+        assert_eq!(
+            hash_key(&f, &args, &[], write, false),
+            *keys.last().unwrap()
+        );
+
+        // Nothing packages the files for another machine.
+        let storage = MockStorage::new(None, false);
+        let (_, dist_command, _) = hash_result_with(&f, &args, &[], &[], |_| Ok(()), storage)
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        assert!(dist_command.is_none());
+    }
+
     #[test]
     fn test_hash_key_proc_macro_linker() {
         let f = TestFixture::new();
@@ -5043,6 +5190,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 has_json: false,
                 gcno: None,
                 target_json: None,
+                explicit_sysroot: None,
                 linker: None,
             },
         });
@@ -5165,6 +5313,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     has_json: false,
                     gcno: None,
                     target_json: None,
+                    explicit_sysroot: None,
                     linker: None,
                 },
             })
@@ -5263,6 +5412,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 has_json: false,
                 gcno: None,
                 target_json: None,
+                explicit_sysroot: None,
                 linker: None,
             },
         });

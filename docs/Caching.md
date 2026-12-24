@@ -16,6 +16,7 @@ In parallel, we also take into account in the hash:
 * Host triple for this rustc
 * Path to the rustc sysroot
 * digests of all the shared libraries in rustc's $sysroot/lib
+* digests of the files of the sysroot that `--sysroot` names, if any
 * A shared, caching reader for rlib dependencies (for dist-client)
 * Parsed arguments from the rustc invocation
   

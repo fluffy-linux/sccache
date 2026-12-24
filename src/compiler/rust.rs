@@ -875,6 +875,31 @@ where
     Ok(outputs)
 }
 
+/// The shared libraries that `rustc` loads, wherever they are, as glibc's dynamic loader
+/// lists them. None on any other system, or if it can't be run.
+fn loaded_shlibs(rustc: &Path, env_vars: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return vec![];
+    }
+    process::Command::new(rustc)
+        .arg("-vV")
+        .env_clear()
+        .envs(env_vars.iter().cloned())
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .output()
+        .map(|output| parse_loaded_shlibs(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+/// The paths in the loader's list, whose lines are `name => path (address)`; those without
+/// a path are the kernel's vDSO and the loader itself.
+fn parse_loaded_shlibs(list: &str) -> Vec<PathBuf> {
+    list.lines()
+        .filter_map(|line| line.split_once(" => ")?.1.rsplit_once(" (0x"))
+        .map(|(path, _)| PathBuf::from(path))
+        .collect()
+}
+
 impl Rust {
     /// Create a new Rust compiler instance, calculating the hashes of
     /// all the shared libraries in its sysroot.
@@ -904,6 +929,11 @@ impl Rust {
             .arg("--print=sysroot")
             .arg("--print=target-libdir");
         let hashed_archive = dist_archive.clone();
+        let loaded = {
+            let executable = executable.clone();
+            let env_vars = env_vars.to_owned();
+            pool.spawn_blocking(move || loaded_shlibs(&executable, &env_vars))
+        };
         let sysroot_and_libs = async move {
             let output = run_input_output(cmd, None).await?;
             //debug!("output.and_then: {}", output);
@@ -930,6 +960,13 @@ impl Rust {
                     })
                 })
                 .collect::<Vec<_>>();
+            // A distribution's rustc may load LLVM from outside its sysroot.
+            libs.extend(
+                loaded
+                    .await?
+                    .into_iter()
+                    .filter(|p| !p.starts_with(&libs_path)),
+            );
             if let Some(path) = hashed_archive {
                 trace!("Hashing {:?} along with rustc libs.", path);
                 libs.push(path);
@@ -3640,6 +3677,31 @@ mod test {
     use std::mem;
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
+
+    #[test]
+    fn test_parse_loaded_shlibs() {
+        let list = "\tlinux-vdso.so.1 (0x00007f0000000000)\n\
+            \tlibLLVM.so.22.1 => /opt/llvm/lib/libLLVM.so.22.1 (0x00007f1000000000)\n\
+            \tlibgone.so.1 => not found\n\
+            \t/lib64/ld-linux-x86-64.so.2 (0x00007f2000000000)\n";
+        assert_eq!(
+            parse_loaded_shlibs(list),
+            [PathBuf::from("/opt/llvm/lib/libLLVM.so.22.1")]
+        );
+    }
+
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
+    fn test_loaded_shlibs() {
+        // This test is a program that loads the C library.
+        let libs = loaded_shlibs(&std::env::current_exe().unwrap(), &[]);
+        assert!(libs.iter().any(|p| p.ends_with("libc.so.6") && p.is_file()));
+        assert!(loaded_shlibs(Path::new("/nonexistent/rustc"), &[]).is_empty());
+    }
 
     fn empty_dep_info() -> RememberedDepInfo {
         RememberedDepInfo {

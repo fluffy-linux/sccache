@@ -1655,6 +1655,39 @@ fn double_path_separators(path: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `path`, a `PATH`, with each entry that has `*` for a directory's whole name replaced by
+/// the directories it matches, in the order of their names: Fluffy Linux's `PATH` is
+/// `/sw/*/bin`, which its C library's `execvp` searches so.
+pub fn search_path(path: &OsStr) -> OsString {
+    let star = std::path::Component::Normal(OsStr::new("*"));
+    let mut dirs = vec![];
+    for entry in std::env::split_paths(path) {
+        if !entry.components().any(|c| c == star) {
+            dirs.push(entry);
+            continue;
+        }
+        let mut matches = vec![PathBuf::new()];
+        for component in entry.components() {
+            if component != star {
+                matches.iter_mut().for_each(|m| m.push(component));
+                continue;
+            }
+            matches = matches
+                .iter()
+                .filter_map(|m| std::fs::read_dir(m).ok())
+                .flat_map(|names| names.flatten().map(|name| name.path()))
+                .filter(|p| {
+                    !p.file_name()
+                        .is_some_and(|n| n.as_encoded_bytes()[0] == b'.')
+                })
+                .collect();
+            matches.sort();
+        }
+        dirs.extend(matches.into_iter().filter(|m| m.is_dir()));
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
 /// Environment variable names are case-insensitive on Windows.
 pub fn env_var_name_matches(key: &OsStr, name: &str) -> bool {
     #[cfg(windows)]
@@ -1827,7 +1860,7 @@ pub(crate) fn make_fifo(path: &Path) {
 mod tests {
     use super::{
         Digest, OsStrExt, TimeMacroFinder, exit_status_from_code, hash_all_archives,
-        hash_all_externs, resolve_compiler_avoiding_wrapper,
+        hash_all_externs, resolve_compiler_avoiding_wrapper, search_path,
     };
     use crate::test::utils::single_threaded_runtime;
     use object::write::Object as WriteObject;
@@ -1847,6 +1880,25 @@ mod tests {
 
     // Dist JWT secrets and PKCE values are stored or sent in this form, so the
     // alphabet and lack of padding must not change.
+    #[test]
+    fn test_search_path() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path();
+        for dir in ["b/bin", "a/bin", "a/lib", ".hidden/bin", "c"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("c/bin"), "").unwrap();
+        let path = |entries: &[&str]| {
+            std::env::join_paths(entries.iter().map(|entry| root.join(entry))).unwrap()
+        };
+
+        assert_eq!(
+            search_path(&path(&["z", "*/bin", "none/*/bin", "a*", "c"])),
+            path(&["z", "a/bin", "b/bin", "a*", "c"])
+        );
+        assert_eq!(search_path("".as_ref()), "");
+    }
+
     #[test]
     fn test_base64_url_safe_engine_output() {
         use base64::Engine;

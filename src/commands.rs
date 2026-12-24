@@ -827,7 +827,7 @@ where
     T: CommandCreatorSync,
 {
     trace!("do_compile");
-    let exe_path = which_in(exe, path, cwd)?;
+    let exe_path = which_in(exe, path.map(|p| crate::util::search_path(&p)), cwd)?;
     let res = request_compile(&mut conn, &exe_path, &cmdline, cwd, env_vars)?;
     handle_compile_response(
         creator, runtime, &mut conn, res, &exe_path, cmdline, cwd, stdout, stderr,
@@ -856,7 +856,7 @@ where
     C: CommandCreatorSync + Clone + Send + Sync + 'static,
 {
     trace!("do_compile_client_side");
-    let exe_path = which_in(exe, path, cwd)?;
+    let exe_path = which_in(exe, path.map(|p| crate::util::search_path(&p)), cwd)?;
     let storage = IpcStorage::connect(conn)?;
     let cache_mode = runtime.block_on(storage.check())?;
     let conn_arc = storage.conn();
@@ -1163,7 +1163,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                          compiling locally instead: {error:#}"
                     );
                     let mut runtime = new_client_runtime()?;
-                    let exe = which_in(Path::new(&exe), env::var_os("PATH"), &cwd)?;
+                    let path = env::var_os("PATH").map(|p| crate::util::search_path(&p));
+                    let exe = which_in(Path::new(&exe), path, &cwd)?;
                     return run_compiler_locally(
                         ProcessCommandCreator::new(&jobserver),
                         &mut runtime,

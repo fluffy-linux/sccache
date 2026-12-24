@@ -409,3 +409,36 @@ fn test_sccache_rustc_name() -> Result<()> {
 
     Ok(())
 }
+
+/// The compiler is found by a `PATH` whose entry is a pattern, with a server and without.
+#[cfg(unix)]
+#[test]
+fn test_wildcard_path() -> Result<()> {
+    let (tempdir, mut command) = command_with_server_conn_failure()?;
+    let bin = tempdir.path().join("rust/bin");
+    fs::create_dir_all(&bin)?;
+    std::os::unix::fs::symlink(which::which("rustc")?, bin.join("rustc"))?;
+    let path = tempdir.path().join("*/bin");
+
+    command
+        .env("PATH", &path)
+        .env("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("rustc "));
+
+    command
+        .env("SCCACHE_SERVER_UDS", tempdir.path().join("socket"))
+        .env_remove("SCCACHE_IGNORE_SERVER_IO_ERROR")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("rustc "));
+
+    sccache_command()
+        .arg("--stop-server")
+        .env("SCCACHE_SERVER_UDS", tempdir.path().join("socket"))
+        .assert()
+        .success();
+
+    Ok(())
+}

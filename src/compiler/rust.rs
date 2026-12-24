@@ -2011,7 +2011,7 @@ fn parse_arguments(
         let path = env_vars
             .iter()
             .find(|(k, _)| env_var_name_matches(k, "PATH"))
-            .map(|(_, v)| v.clone());
+            .map(|(_, v)| crate::util::search_path(v));
         match which::which_in(&linker, path, cwd) {
             Ok(path) => Some(path),
             Err(_) => cannot_cache!("proc-macro linker", linker),

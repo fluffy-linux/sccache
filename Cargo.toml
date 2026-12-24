@@ -155,7 +155,6 @@ cfg_aliases = "0.2.2"
 assert_cmd = "2.1.0"
 cc = "1.9"
 chrono = "0.4.42"
-divan = { package = "codspeed-divan-compat", version = "4" }
 filetime = "0.2"
 object = { version = "0.40", features = ["write"] }
 predicates = "=3.1.0"
@@ -163,10 +162,6 @@ serial_test = "3.1"
 socket2 = "0.6"
 temp-env = "0.3.6"
 test-case = "3.3.1"
-thirtyfour = { version = "0.38.1", default-features = false, features = [
-  "reqwest",
-  "rustls",
-] }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -289,21 +284,6 @@ dist-tests = ["dist-client", "dist-server"]
 [workspace]
 exclude = ["tests/test-crate"]
 members = ["tests/integration/randomize_readdir"]
-
-[[bench]]
-harness = false
-name = "sccache_bench"
-test = false
-
-[[bench]]
-harness = false
-name = "preprocessor_cache_bench"
-test = false
-
-[[bench]]
-harness = false
-name = "time_macro_bench"
-test = false
 
 [lints]
 workspace = true

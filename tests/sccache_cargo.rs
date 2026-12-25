@@ -15,6 +15,7 @@ use predicates::prelude::*;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use test_case::test_case;
 
 #[macro_use]
 extern crate log;
@@ -961,5 +962,57 @@ fn build_proc_macro_workspace(
         .current_dir(src)
         .assert()
         .try_success()?;
+    Ok(())
+}
+
+/// The arguments don't say all that goes into an rlib: the source may name a static library, and
+/// rustc may be a script that adds arguments.
+#[cfg(unix)]
+#[test_case("new object", ""; "static library")]
+#[test_case("old object", "--cfg flag"; "rustc script")]
+fn test_rustc_change_outside_arguments(object: &str, script_args: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let test_info = SccacheTest::new(None)?;
+    let dir = test_info.tempdir.path();
+    let rustc = dir.join("rustc");
+    fs::create_dir(dir.join("lib"))?;
+    fs::write(
+        dir.join("native.rs"),
+        r#"#[link(name = "foo", kind = "static")]
+        extern "C" {}
+        #[cfg(flag)]
+        pub const FLAG: &str = "flag set";
+        "#,
+    )?;
+
+    for (object, script_args) in [("old object", ""), (object, script_args)] {
+        let header = ar::Header::new(b"foo.o".to_vec(), object.len() as u64);
+        ar::Builder::new(fs::File::create(dir.join("lib/libfoo.a"))?)
+            .append(&header, object.as_bytes())?;
+        // sccache looks for the rustc behind one that takes `+stable`, as rustup's does.
+        let script = format!("test \"$1\" != +stable && exec rustc \"$@\" {script_args}");
+        fs::write(&rustc, format!("#!/bin/sh\n{script}\n"))?;
+        fs::set_permissions(&rustc, PermissionsExt::from_mode(0o755))?;
+
+        let compile = || -> Result<()> {
+            sccache_command()
+                .arg(&rustc)
+                .args(["--crate-name=native", "--crate-type=rlib", "--emit=link"])
+                .args(["--out-dir=.", "-Lnative=lib", "native.rs"])
+                .current_dir(dir)
+                .assert()
+                .try_success()?;
+            let rlib = fs::read(dir.join("libnative.rlib"))?;
+            let rlib = String::from_utf8_lossy(&rlib);
+            assert!(rlib.contains(object));
+            assert_eq!(rlib.contains("flag set"), !script_args.is_empty());
+            Ok(())
+        };
+        compile()?;
+        zero_stats()?;
+        compile()?;
+        assert_only_rust_hits(&test_info, 1)?;
+    }
     Ok(())
 }

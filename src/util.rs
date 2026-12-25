@@ -452,7 +452,7 @@ pub fn new_client_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 /// The hash is calculated by adding the filename of each archive entry followed
 /// by its contents, ignoring headers and other file metadata. This primarily
 /// exists because Apple's `ar` tool inserts timestamps for each file with
-/// no way to disable this behavior.
+/// no way to disable this behavior. A file that is no archive is hashed whole.
 pub async fn hash_all_archives(
     files: &[PathBuf],
     pool: &tokio::runtime::Handle,
@@ -467,22 +467,15 @@ pub async fn hash_all_archives(
                 .with_context(|| format!("Failed to open file for hashing: {:?}", path))?;
             // SAFETY: the mapping is private and read-only, so we never see our
             // own writes. Truncating the file while it is mapped would raise
-            // SIGBUS; these are toolchain archives, not files rewritten while
-            // a compile that uses them is hashing them.
+            // SIGBUS. A build finishes a library before a compile uses it; if
+            // it rewrites another one in the same directory meanwhile, this
+            // server ends, and its clients compile locally.
             let archive_mmap =
                 unsafe { memmap2::MmapOptions::new().map_copy_read_only(&archive_file)? };
 
-            if let Ok(fat) = MachOFatFile32::parse(&*archive_mmap) {
-                for arch in fat.arches() {
-                    hash_regular_archive(&mut m, arch.data(&*archive_mmap)?)?;
-                }
-            } else if let Ok(fat) = MachOFatFile64::parse(&*archive_mmap) {
-                for arch in fat.arches() {
-                    hash_regular_archive(&mut m, arch.data(&*archive_mmap)?)?;
-                }
-            } else {
-                // Not a FatHeader at all, regular archive.
-                hash_regular_archive(&mut m, &archive_mmap)?;
+            // glibc's `libm.a`, for one, is a linker script.
+            if hash_archive(&mut m, &archive_mmap, &path).is_err() {
+                m.update(&archive_mmap);
             }
 
             Ok(m.finish())
@@ -538,12 +531,40 @@ fn rustc_metadata_section(data: &[u8]) -> Option<&[u8]> {
     section.data().ok().filter(|bytes| !bytes.is_empty())
 }
 
-fn hash_regular_archive(m: &mut Digest, data: &[u8]) -> Result<()> {
+fn hash_archive(m: &mut Digest, data: &[u8], path: &Path) -> Result<()> {
+    if let Ok(fat) = MachOFatFile32::parse(data) {
+        for arch in fat.arches() {
+            hash_regular_archive(m, arch.data(data)?, path)?;
+        }
+    } else if let Ok(fat) = MachOFatFile64::parse(data) {
+        for arch in fat.arches() {
+            hash_regular_archive(m, arch.data(data)?, path)?;
+        }
+    } else {
+        // Not a FatHeader at all, regular archive.
+        hash_regular_archive(m, data, path)?;
+    }
+    Ok(())
+}
+
+fn hash_regular_archive(m: &mut Digest, data: &[u8], path: &Path) -> Result<()> {
     let archive = ArchiveFile::parse(data)?;
+    if archive.is_thin() {
+        // rustc copies a `+whole-archive` library as it is, so a thin one isn't equal to a regular
+        // one with the same members: only the latter has them in it.
+        m.update(&object::archive::THIN_MAGIC);
+    }
     for entry in archive.members() {
         let entry = entry?;
         m.update(entry.name());
-        m.update(entry.data(data)?);
+        if entry.is_thin() {
+            // A thin archive has only the path of a member, relative to its own.
+            m.update(&fs::read(
+                path.with_file_name(str::from_utf8(entry.name())?),
+            )?);
+        } else {
+            m.update(entry.data(data)?);
+        }
     }
     Ok(())
 }
@@ -1992,6 +2013,56 @@ mod tests {
             format!("{err:#}").contains("missing.lib"),
             "the error should name the file that failed: {err:#}"
         );
+    }
+
+    #[test]
+    fn test_hash_all_archives_reads_thin_archive_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = coff_archive(&[("foo.o/", b"code")]);
+        // The header of the member, but not its contents.
+        let thin = [b"!<thin>\n", &regular[8..68]].concat();
+        let files = ["regular.a", "thin.a"].map(|name| dir.path().join(name));
+        std::fs::write(&files[0], regular).unwrap();
+        std::fs::write(&files[1], thin).unwrap();
+
+        let runtime = single_threaded_runtime();
+        let hashes = |member: &[u8]| {
+            std::fs::write(dir.path().join("foo.o"), member).unwrap();
+            runtime
+                .block_on(hash_all_archives(&files, runtime.handle()))
+                .unwrap()
+        };
+        let first = hashes(b"code");
+        // For `+whole-archive`, rustc copies either as it is.
+        assert_ne!(first[0], first[1]);
+        let changed = hashes(b"changed");
+        assert_eq!(changed[0], first[0]);
+        assert_ne!(changed[1], first[1]);
+    }
+
+    #[test]
+    fn test_hash_all_archives_takes_any_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = coff_archive(&[("foo.obj/", b"code")]);
+        let files = [
+            ("empty.a", &b""[..]),
+            ("script1.a", b"GROUP ( /lib/libm-1.a )"),
+            ("script2.a", b"GROUP ( /lib/libm-2.a )"),
+            ("cut1.a", &archive[..archive.len() - 1]),
+            ("cut2.a", &archive[..archive.len() - 2]),
+        ]
+        .map(|(name, contents)| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        });
+
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_all_archives(&files, runtime.handle()))
+            .unwrap();
+        let distinct: std::collections::HashSet<_> = hashes.iter().collect();
+        assert_eq!(distinct.len(), files.len());
     }
 
     #[test]

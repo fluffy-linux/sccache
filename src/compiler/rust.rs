@@ -36,6 +36,7 @@ use async_trait::async_trait;
 use filetime::FileTime;
 use fs_err as fs;
 use log::Level::Trace;
+use object::archive;
 #[cfg(feature = "dist-client")]
 use semver::Version;
 #[cfg(feature = "dist-client")]
@@ -50,9 +51,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::hash::Hash;
-#[cfg(feature = "dist-client")]
-use std::io;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -298,7 +297,8 @@ pub struct Rust {
     /// The `--print=target-libdir` of this rustc, i.e. `$libdir/rustlib/$target/lib`.
     #[cfg(feature = "dist-client")]
     target_libdir: PathBuf,
-    /// The digests of all the shared libraries in rustc's $sysroot/lib (or /bin on Windows).
+    /// The digests of rustc's executable, and of all the shared libraries in its $sysroot/lib
+    /// (or /bin on Windows).
     compiler_shlibs_digests: Vec<String>,
     /// The custom dist toolchain archive for this rustc, if configured.
     dist_archive: Option<PathBuf>,
@@ -321,7 +321,8 @@ pub struct RustHasher {
     /// The `--print=target-libdir` of this rustc, i.e. `$libdir/rustlib/$target/lib`.
     #[cfg(feature = "dist-client")]
     target_libdir: PathBuf,
-    /// The digests of all the shared libraries in rustc's $sysroot/lib (or /bin on Windows).
+    /// The digests of rustc's executable, and of all the shared libraries in its $sysroot/lib
+    /// (or /bin on Windows).
     compiler_shlibs_digests: Vec<String>,
     /// The custom dist toolchain archive for this rustc, if configured.
     dist_archive: Option<PathBuf>,
@@ -348,8 +349,10 @@ pub struct ParsedArguments {
     externs: Vec<PathBuf>,
     /// The directories searched for rlibs
     crate_link_paths: Vec<PathBuf>,
-    /// Static libraries linked to in the compile.
+    /// Static libraries linked to on the commandline.
     staticlibs: Vec<PathBuf>,
+    /// The directories searched for static libraries, in this order
+    static_link_paths: Vec<PathBuf>,
     /// The crate name passed to --crate-name.
     crate_name: String,
     /// The crate types that will be generated
@@ -427,7 +430,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"7";
+const CACHE_VERSION: &[u8] = b"8";
 
 /// Run `rustc --emit=dep-info` to get the list of source files and env-deps.
 ///
@@ -878,6 +881,19 @@ where
     Ok(outputs)
 }
 
+/// The file of `program`, which `PATH` finds if it is only a name.
+fn find_program(
+    program: &OsStr,
+    env_vars: &[(OsString, OsString)],
+    cwd: &Path,
+) -> which::Result<PathBuf> {
+    let path = env_vars
+        .iter()
+        .find(|(k, _)| env_var_name_matches(k, "PATH"))
+        .map(|(_, v)| crate::util::search_path(v));
+    which::which_in(program, path, cwd)
+}
+
 /// The shared libraries that `rustc` loads, wherever they are, as glibc's dynamic loader
 /// lists them. None on any other system, or if it can't be run.
 fn loaded_shlibs(rustc: &Path, env_vars: &[(OsString, OsString)]) -> Vec<PathBuf> {
@@ -905,7 +921,7 @@ fn parse_loaded_shlibs(list: &str) -> Vec<PathBuf> {
 
 impl Rust {
     /// Create a new Rust compiler instance, calculating the hashes of
-    /// all the shared libraries in its sysroot.
+    /// its executable and all the shared libraries in its sysroot.
     pub async fn new<T>(
         mut creator: T,
         executable: PathBuf,
@@ -932,6 +948,7 @@ impl Rust {
             .arg("--print=sysroot")
             .arg("--print=target-libdir");
         let hashed_archive = dist_archive.clone();
+        let program = find_program(executable.as_os_str(), env_vars, Path::new("."));
         let loaded = {
             let executable = executable.clone();
             let env_vars = env_vars.to_owned();
@@ -970,6 +987,8 @@ impl Rust {
                     .into_iter()
                     .filter(|p| !p.starts_with(&libs_path)),
             );
+            // rustc may be a script that runs another one with more arguments.
+            libs.extend(program.ok());
             if let Some(path) = hashed_archive {
                 trace!("Hashing {:?} along with rustc libs.", path);
                 libs.push(path);
@@ -1368,13 +1387,16 @@ struct ArgLinkPath {
 }
 impl FromArg for ArgLinkPath {
     fn process(arg: OsString) -> ArgParseResult<Self> {
-        let (kind, path) = match split_os_string_arg(arg, "=")? {
-            (kind, Some(path)) => (kind, path),
+        let arg = String::process(arg)?;
+        let (kind, path) = match arg.split_once('=') {
+            Some((kind @ ("dependency" | "crate" | "native" | "framework" | "all"), path)) => {
+                (kind, path)
+            }
             // If no kind is specified, the path is used to search for all kinds
-            (path, None) => ("all".to_owned(), path),
+            _ => ("all", arg.as_str()),
         };
         Ok(ArgLinkPath {
-            kind,
+            kind: kind.to_owned(),
             path: path.into(),
         })
     }
@@ -1839,7 +1861,7 @@ fn parse_arguments(
             Some(LinkLibrary(ArgLinkLibrary { kind, name })) => {
                 // Link modifiers follow the kind (e.g. `static:+bundle`), and `-bundle` libraries
                 // aren't copied into the rlib, so they don't change the output.
-                // Libraries without a kind are never bundled.
+                // Libraries without a kind are only bundled if the source says so.
                 let bundled_static = kind.as_deref().is_some_and(|kind| {
                     matches!(
                         kind.split_once(':').unwrap_or((kind, "")),
@@ -1847,7 +1869,8 @@ fn parse_arguments(
                     )
                 });
                 if bundled_static {
-                    static_lib_names.push(name.to_owned());
+                    let verbatim = kind.as_deref().is_some_and(|k| k.contains("+verbatim"));
+                    static_lib_names.push((name.to_owned(), verbatim));
                 } else {
                     unbundled_library = Some(name.to_owned());
                 }
@@ -2019,11 +2042,7 @@ fn parse_arguments(
         let Some(linker) = linker.or_else(|| default_linker(host).map(str::to_owned)) else {
             cannot_cache!("proc-macro linker", "default".to_owned())
         };
-        let path = env_vars
-            .iter()
-            .find(|(k, _)| env_var_name_matches(k, "PATH"))
-            .map(|(_, v)| crate::util::search_path(v));
-        match which::which_in(&linker, path, cwd) {
+        match find_program(OsStr::new(&linker), env_vars, cwd) {
             Ok(path) => Some(path),
             Err(_) => cannot_cache!("proc-macro linker", linker),
         }
@@ -2063,7 +2082,11 @@ fn parse_arguments(
     // Locate all static libs specified on the commandline.
     let staticlibs = static_lib_names
         .into_iter()
-        .filter_map(|name| {
+        .filter_map(|(name, verbatim)| {
+            if verbatim {
+                let mut files = static_link_paths.iter().map(|path| path.join(&name));
+                return files.find(|path| path.exists());
+            }
             for path in static_link_paths.iter() {
                 for f in &[
                     format_args!("lib{}.a", name),
@@ -2093,6 +2116,7 @@ fn parse_arguments(
         externs,
         crate_link_paths,
         staticlibs,
+        static_link_paths,
         crate_name,
         dep_info: dep_info.map(|s| s.into()),
         gcno: gcno.map(|s| s.into()),
@@ -2171,6 +2195,73 @@ fn sysroot_files(sysroot: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+/// Whether rustc may take `path` for a static library: by its name or, as `+verbatim` lets it
+/// have any, by its contents. An rlib is an archive too, but of a crate, which `--extern` names.
+fn is_static_library(path: &Path) -> bool {
+    path.is_file()
+        && match path.extension().and_then(OsStr::to_str) {
+            Some("a" | "lib") => true,
+            Some("rlib") => false,
+            _ => {
+                let mut magic = [0; 8];
+                fs::File::open(path)
+                    .and_then(|mut file| file.read_exact(&mut magic))
+                    .is_ok()
+                    && [archive::MAGIC, archive::THIN_MAGIC].contains(&magic)
+            }
+        }
+}
+
+/// The digests of the names and contents of the static libraries that rustc may copy into the
+/// crate. The source can name them in a `#[link]` as well as the commandline in a `-l`, so these
+/// are all those in `dirs`, where rustc looks for them, and any others of `named`, by `-l`.
+async fn hash_static_libraries(
+    dirs: &[PathBuf],
+    named: &[PathBuf],
+    pool: &tokio::runtime::Handle,
+) -> Result<Vec<String>> {
+    let mut names = HashSet::new();
+    let mut libs = vec![];
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let start = libs.len();
+        for entry in entries {
+            let entry = entry?;
+            // rustc takes the first file of a name.
+            if is_static_library(&entry.path()) && names.insert(entry.file_name()) {
+                libs.push((start, entry.path()));
+            }
+        }
+        libs[start..].sort();
+    }
+    let start = libs.len();
+    for lib in named {
+        if !libs.iter().any(|(_, found)| found == lib) {
+            libs.push((start, lib.clone()));
+        }
+    }
+    let digests = libs.iter().map(|(start, lib)| async move {
+        let mut m = Digest::new();
+        // `start` tells the directories apart: for an MSVC target rustc prefers `foo.lib` to
+        // `libfoo.a`, but only in the same one.
+        (start, lib.file_name()).hash(&mut HashToDigest { digest: &mut m });
+        match hash_all_archives(std::slice::from_ref(lib), pool).await {
+            Ok(contents) => m.update(contents.concat().as_bytes()),
+            // Just deleted, or another user's: rustc can't copy it either.
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<io::Error>().map(io::Error::kind),
+                    Some(io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(m.finish())
+    });
+    futures::future::try_join_all(digests).await
 }
 
 /// The Cargo build directory holding `output_dir`, as a basedir: its nearest ancestor with
@@ -2297,11 +2388,11 @@ where
             .map(|e| cwd.join(e))
             .collect::<Vec<_>>();
         let extern_hashes = hash_all_externs(&abs_externs, pool);
-        // Hash the contents of the staticlibs listed on the commandline.
+        // Hash the static libraries that the source or the commandline may name.
         trace!(
-            "[{}]: hashing {} staticlibs",
+            "[{}]: hashing the static libraries in {} directories",
             self.parsed_args.crate_name,
-            self.parsed_args.staticlibs.len()
+            self.parsed_args.static_link_paths.len()
         );
         let abs_staticlibs = self
             .parsed_args
@@ -2309,7 +2400,8 @@ where
             .iter()
             .map(|s| cwd.join(s))
             .collect::<Vec<_>>();
-        let staticlib_hashes = hash_all_archives(&abs_staticlibs, pool);
+        let staticlib_hashes =
+            hash_static_libraries(&self.parsed_args.static_link_paths, &abs_staticlibs, pool);
 
         // Hash the content of the specified target json file, if any.
         let mut target_json_files = Vec::new();
@@ -2430,8 +2522,8 @@ where
                 // We exclude a few arguments from the hash:
                 //   -L, --extern, --out-dir, --diagnostic-width
                 // These contain paths which aren't relevant to the output, and the compiler inputs
-                // in those paths (rlibs and static libs used in the compilation) are used as hash
-                // inputs below.
+                // in those paths (rlibs used in the compilation, and all static libs) are used as
+                // hash inputs below.
                 .filter(|&(arg, _)| {
                     !(arg == "--extern"
                         || arg == "-L"
@@ -2463,7 +2555,8 @@ where
         }
         // 4. The digest of all source files (this includes src file from cmdline).
         // 5. The digest of all files listed on the commandline (self.externs).
-        // 6. The digest of all static libraries listed on the commandline (self.staticlibs).
+        // 6. The digest of all static libraries in the directories listed on the commandline
+        //    (self.static_link_paths), and of others listed there (self.staticlibs).
         // 7. The digest of the content of the target json file specified via `--target` (if any),
         //    and of the files of the sysroot specified via `--sysroot` (if any).
         for h in source_hashes
@@ -3777,6 +3870,38 @@ mod test {
         assert!(loaded_shlibs(Path::new("/nonexistent/rustc"), &[]).is_empty());
     }
 
+    /// A script that runs rustc may change the arguments it adds.
+    #[test]
+    fn test_rustc_executable_digest() {
+        let f = TestFixture::new();
+        let sysroot = f.tempdir.path();
+        fs::create_dir(sysroot.join(LIBS_DIR)).unwrap();
+        let rustc = f.mk_bin("script/rustc").unwrap();
+        let env_vars = [("PATH".into(), rustc.parent().unwrap().into())];
+        let runtime = single_threaded_runtime();
+        let digests = |executable: &Path, script: &str| {
+            fs::write(&rustc, script).unwrap();
+            let creator = new_creator();
+            let stdout = format!("{0}\n{0}", sysroot.display());
+            next_command(&creator, Ok(MockChild::new(exit_status(0), stdout, "")));
+            Rust::new(
+                creator,
+                executable.to_owned(),
+                &env_vars,
+                TEST_RUSTC_VERSION,
+                None,
+                runtime.handle().clone(),
+            )
+            .wait()
+            .unwrap()
+            .compiler_shlibs_digests
+        };
+        // cargo gives a RUSTC_WORKSPACE_WRAPPER only the name.
+        for executable in [&*rustc, Path::new("rustc")] {
+            assert_ne!(digests(executable, "v1"), digests(executable, "v2"));
+        }
+    }
+
     fn empty_dep_info() -> RememberedDepInfo {
         RememberedDepInfo {
             inputs: Default::default(),
@@ -4283,6 +4408,118 @@ LLVM version: 15.0.2
         assert!(dist_command.is_none());
     }
 
+    /// rustc copies the libraries that a `#[link]` in the source names, which isn't known here.
+    #[test]
+    fn test_hash_key_static_libraries() {
+        let f = TestFixture::new();
+        let root = f.tempdir.path();
+        // The key with these `-L` and these archives, each of one object.
+        let key = |link_paths: &[&str], archives: &[(&str, &str)]| {
+            for dir in ["a", "b"] {
+                let _ = fs::remove_dir_all(root.join(dir));
+                fs::create_dir(root.join(dir)).unwrap();
+            }
+            for (path, object) in archives {
+                let mut archive = ar::Builder::new(File::create(root.join(path)).unwrap());
+                let header = ar::Header::new(b"foo.o".to_vec(), object.len() as u64);
+                archive.append(&header, object.as_bytes()).unwrap();
+            }
+            let mut args = vec![
+                "--emit",
+                "link",
+                "foo.rs",
+                "--out-dir",
+                "out",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+            ];
+            args.extend(link_paths.iter().flat_map(|path| ["-L", path]));
+            hash_key_with(&f, &args, &[], &[], nothing, MockStorage::new(None, false))
+        };
+        let a = ["native=a"];
+        let ab = ["native=a", "native=b"];
+
+        let same = [
+            key(&a, &[("a/libx.a", "1")]),
+            key(&["all=a"], &[("a/libx.a", "1")]),
+            key(&["a"], &[("a/libx.a", "1")]),
+            key(&["a", "native=a"], &[("a/libx.a", "1")]),
+            // rustc never sees the second.
+            key(&ab, &[("a/libx.a", "1"), ("b/libx.a", "2")]),
+            key(&["a", "crate=b"], &[("a/libx.a", "1"), ("b/liby.a", "1")]),
+            key(&a, &[("a/libx.a", "1"), ("a/liby.rlib", "1")]),
+        ];
+        assert!(same.iter().all_equal(), "{same:#?}");
+
+        let different = [
+            key(&a, &[]),
+            key(&a, &[("a/libx.a", "1")]),
+            key(&a, &[("a/libx.a", "2")]),
+            // Which library has which contents.
+            key(&a, &[("a/liby.a", "1")]),
+            key(&a, &[("a/libx.a", "1"), ("a/liby.a", "2")]),
+            key(&a, &[("a/libx.a", "2"), ("a/liby.a", "1")]),
+            // For an MSVC target, x is x.lib in the first of these, and libx.a in the second.
+            key(&ab, &[("a/libx.a", "1"), ("a/x.lib", "2")]),
+            key(&ab, &[("a/libx.a", "1"), ("b/x.lib", "2")]),
+            // `+verbatim` in the source.
+            key(&a, &[("a/x.bin", "1")]),
+            key(&a, &[("a/x.bin", "2")]),
+        ];
+        assert!(different.iter().all_unique(), "{different:#?}");
+
+        // The order in which a directory lists its files isn't fixed.
+        let [x, y] = [("a/libx.a", "1"), ("a/liby.a", "2")];
+        assert_eq!(key(&a, &[x, y]), key(&a, &[y, x]));
+    }
+
+    #[test]
+    fn test_hash_static_libraries_once() {
+        let f = TestFixture::new();
+        let lib = f.touch("lib/libfoo.a").unwrap();
+        let dirs = vec![lib.parent().unwrap().to_owned(); 2];
+        let runtime = single_threaded_runtime();
+        let hashes = runtime
+            .block_on(hash_static_libraries(&dirs, &[lib], runtime.handle()))
+            .unwrap();
+        assert_eq!(hashes.len(), 1);
+    }
+
+    /// `-l` may name a file that doesn't look like a static library, or isn't in the directories
+    /// of `-L` themselves.
+    #[test]
+    fn test_hash_key_static_library_verbatim() {
+        let f = TestFixture::new();
+        f.touch("lib/sub/foo.o").unwrap();
+        let args = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-L",
+            "native=lib",
+            "-l",
+            "static:+whole-archive,+verbatim=sub/foo.o",
+        ];
+        let key = |contents: &str| {
+            let write = |root: &Path| Ok(fs::write(root.join("lib/sub/foo.o"), contents)?);
+            hash_key(&f, &args, &[], write, false)
+        };
+        let v1 = key("v1");
+        assert_ne!(v1, key("v2"));
+        assert_eq!(v1, key("v1"));
+        // Another job may delete a library while we look at it. It is for rustc to complain.
+        let delete = |root: &Path| Ok(fs::remove_file(root.join("lib/sub/foo.o"))?);
+        assert_ne!(v1, hash_key(&f, &args, &[], delete, false));
+    }
+
     #[test]
     fn test_hash_key_proc_macro_linker() {
         let f = TestFixture::new();
@@ -4477,6 +4714,65 @@ LLVM version: 15.0.2
         );
         let expected = if hashed { vec![lib] } else { vec![] };
         assert_eq!(h.staticlibs, expected);
+    }
+
+    #[test]
+    fn test_parse_arguments_static_lib_verbatim() {
+        let f = TestFixture::new();
+        let lib = f.touch("bar.a").unwrap();
+        let staticlibs = |name: &str| {
+            let h = parses!(
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "link",
+                "-L",
+                format!("native={}", lib.parent().unwrap().display()),
+                "-l",
+                format!("static:+verbatim={name}"),
+                "foo.rs",
+                "--out-dir",
+                "out"
+            );
+            h.staticlibs
+        };
+        assert_eq!(staticlibs("bar.a"), [lib.as_path()]);
+        assert!(staticlibs("bar").is_empty());
+    }
+
+    #[test]
+    fn test_parse_arguments_link_paths() {
+        let h = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            "-L",
+            "native=a",
+            "-L",
+            "crate=b",
+            "-L",
+            "dependency=c",
+            "-L",
+            "framework=d",
+            "-L",
+            "all=e",
+            "-L",
+            "f",
+            // To rustc this is all a path, as `g` is no kind.
+            "-L",
+            "g=h",
+            "foo.rs",
+            "--out-dir",
+            "out"
+        );
+        let paths = |dirs: &[&str]| dirs.iter().map(|d| Path::new(".").join(d)).collect_vec();
+        assert_eq!(h.static_link_paths, paths(&["a", "e", "f", "g=h"]));
+        assert_eq!(h.crate_link_paths, paths(&["b", "c", "e", "f", "g=h"]));
     }
 
     #[test]
@@ -5143,6 +5439,10 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         let mut m = Digest::new();
         m.update(b"baz.o");
         m.update(&vec![0; BAZ_O_SIZE as usize]);
+        let contents_digest = m.finish();
+        let mut m = Digest::new();
+        (0_usize, Some(OsStr::new("libbaz.a"))).hash(&mut HashToDigest { digest: &mut m });
+        m.update(contents_digest.as_bytes());
         let libbaz_a_digest = m.finish();
 
         let mut emit = HashSet::new();
@@ -5178,6 +5478,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 externs: vec!["bar.rlib".into()],
                 crate_link_paths: vec![],
                 staticlibs: vec![f.tempdir.path().join("libbaz.a")],
+                static_link_paths: vec![],
                 crate_name: "foo".into(),
                 crate_types: CrateTypes {
                     rlib: true,
@@ -5301,6 +5602,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     externs: vec!["bar.rlib".into()],
                     crate_link_paths: vec![],
                     staticlibs: vec![],
+                    static_link_paths: vec![],
                     crate_name: "foo".into(),
                     crate_types: CrateTypes {
                         rlib: true,
@@ -5400,6 +5702,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 externs: vec![],
                 crate_link_paths: vec![],
                 staticlibs: vec![],
+                static_link_paths: vec![],
                 crate_name: "foo".into(),
                 crate_types: CrateTypes {
                     rlib: true,
